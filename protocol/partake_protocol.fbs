@@ -267,16 +267,25 @@ table OpenRequest {
      * is opened for read-only access. If the key refers to an unshared object,
      * behavior depends on the 'wait' flag. If 'wait' is false, status is
      * OBJECT_BUSY. If 'wait' is true, partaked waits for the object to be
-     * shared and opens it for read-only access before responding. If the
-     * object is closed by its writer before ever being shared, the wait is
-     * canceled and a status of NO_SUCH_OBJECT is returned.
+     * shared and opens it for read-only access before responding. An object
+     * that is closed by its writer before ever being shared can never be
+     * opened: status is NO_SUCH_OBJECT, and a pending wait is canceled with
+     * that status.
+     *
+     * The above applies even if this connection is the writer of the
+     * unshared object: the Open waits until this connection shares the
+     * object (so the client must not wait for the response before sending
+     * the Share).
      *
      * If 'policy' is PRIMITIVE, the object is opened for read and write
      * access.
      *
      * If the key is of a voucher, the object it refers to is opened as above.
-     * If 'wait' is true, opening succeeds even if the voucher expires before
-     * the object can be opened.
+     * One use of the voucher is consumed when the Open succeeds or begins
+     * waiting; it is not consumed if status is OBJECT_BUSY. If 'wait' is
+     * true, opening succeeds even if the voucher expires before the object
+     * can be opened; if the wait is canceled (or the connection closes), the
+     * consumed use is not restored.
      *
      * In all cases, successfully opened objects must be closed when done with.
      */
@@ -338,17 +347,21 @@ table UnshareRequest {
 
     /*
      * The key must not be of a voucher and must refer to a DEFAULT, shared
-     * object that is opened by this client (for reading), or else status is
-     * NO_SUCH_OBJECT.
+     * object that is opened by this connection (for reading), or else status
+     * is NO_SUCH_OBJECT.
      *
      * If the object is exclusively opened by this connection (i.e., opened
      * exactly once by this connection, not opened by any other connections,
-     * and no vouchers outstanding), the object is removed from circulation,
-     * marked unshared, assigned a new key, and reopened by this connection
-     * with read and write access. Otherwise, behavior depends on the 'wait'
-     * flag. If 'wait' is false, status is OBJECT_BUSY. If 'wait' is true, the
-     * request is suspended until this connection becomes the exclusive holder
-     * of access to the object, so that unsharing can take place.
+     * and no vouchers outstanding (see CreateVoucher regarding expired
+     * vouchers)), the object is removed from circulation, marked unshared,
+     * assigned a new key, and reopened by this connection with read and
+     * write access. Otherwise, behavior depends on the 'wait' flag. If
+     * 'wait' is false, status is OBJECT_BUSY. If 'wait' is true, the request
+     * is suspended until this connection becomes the exclusive holder of
+     * access to the object, so that unsharing can take place. If this
+     * connection has opened the object more than once, that requires this
+     * connection to close the extra opens (which it may do while the Unshare
+     * is pending).
      *
      * Even if 'wait' is true, if another Unshare request (by this or another
      * connection) is pending on the object, the request fails immediately with
@@ -359,7 +372,9 @@ table UnshareRequest {
      * (while other connections still hold access).
      *
      * A pending Unshare request does not, however, prevent this or another
-     * client from opening the object or creating vouchers for the object.
+     * connection from opening the object or creating vouchers for the object.
+     * Such Opens and vouchers further delay the Unshare; if other connections
+     * keep opening the object, the Unshare may be delayed indefinitely.
      *
      * Upon successful completion of an Unshare, the old key of the object
      * is completely removed from partaked and no client can ever open it
@@ -377,8 +392,8 @@ table UnshareRequest {
      * modifies the data in place (and potentially passes it to yet other
      * processes) without incurring the overhead of copying data (and
      * allocating a new object). Whatever system that coordinates access to the
-     * objects must ensure that deadlock or premature unsharing does not
-     * occur.
+     * objects must ensure that deadlock, starvation, or premature unsharing
+     * does not occur.
      */
 }
 
@@ -395,7 +410,11 @@ table CreateVoucherRequest {
 
     /*
      * The key must refer to an existing object, or else status is
-     * NO_SUCH_OBJECT. The key may be of a voucher.
+     * NO_SUCH_OBJECT. The key may be of a (valid) voucher, in which case the
+     * new voucher refers to the same object and no use of the given voucher
+     * is consumed. The object need not be opened by this connection, and may
+     * be unshared (in which case the voucher can be opened with 'wait' to
+     * await sharing).
      *
      * A voucher that refers to the given object is issued and its key is
      * returned.
@@ -408,14 +427,16 @@ table CreateVoucherRequest {
      * want to wait for an acknowledgment from the second client before it can
      * close the object.
      *
-     * The only possible operations on a voucher are Open and DiscardVoucher.
+     * The only possible operations on a voucher are Open, CreateVoucher, and
+     * DiscardVoucher.
      *
      * The voucher is created with the given count, which specifies the number
      * of times it can be opened or discarded before it becomes invalid. The
-     * count must not be zero. A count of 4,294,967,295 (maximum value of
-     * uint32) can be used when it is not known how many peers will receive the
-     * voucher (for example in a publish-subscribe scheme where the publisher
-     * does not know the number of its subscribers).
+     * count must not be zero, or else status is INVALID_REQUEST. A count of
+     * 4,294,967,295 (maximum value of uint32) can be used when it is not known
+     * how many peers will receive the voucher (for example in a
+     * publish-subscribe scheme where the publisher does not know the number
+     * of its subscribers).
      *
      * To prevent lost vouchers from causing shared memory to fill up with
      * unused objects (for example when a process handling vouchers crashes),
@@ -425,6 +446,9 @@ table CreateVoucherRequest {
      * discard it) without delay. Voucher expiry should not be relied upon for
      * normal operation, except in the (unavoidable) case of using a voucher to
      * share an object with an unknown number of receivers.
+     *
+     * An expired voucher may continue to count as outstanding (preventing
+     * Unshare) for a short time after it expires.
      *
      * Voucher keys live in the same namespace as ordinary keys. Thus they are
      * guaranteed to be unique during the lifetime of the partaked instance.
@@ -443,9 +467,12 @@ table DiscardVoucherRequest {
     /*
      * The key must exist, or else status is NO_SUCH_OBJECT.
      *
-     * If the key is of a voucher, it is caused to immediately expire. If the
-     * voucher is the only remaining reference to an object, the object is
-     * accordingly deallocated without waiting for the voucher to time out.
+     * If the key is of a voucher, one use of the voucher is consumed, exactly
+     * as if it were opened, and the voucher becomes invalid when all of its
+     * uses have been consumed. If the voucher was the only remaining reference
+     * to an object, the object is accordingly deallocated without waiting for
+     * the voucher to time out. A voucher that has expired or has no remaining
+     * uses does not exist for the purpose of this request.
      *
      * If the key is not of a voucher but an ordinary object key, this is a
      * no-op. (This allows clients to be agnostic about whether keys it
